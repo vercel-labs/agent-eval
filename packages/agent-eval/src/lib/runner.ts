@@ -58,6 +58,7 @@ export class StartRateLimiter {
     }
     return new Promise<void>((resolve) => {
       this.queue.push(resolve);
+      this.ensureTimer();
     });
   }
 
