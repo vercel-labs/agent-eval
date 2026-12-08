@@ -17,7 +17,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 import type { AgentRunOptions, AgentRunResult } from '../types.js';
-import type { RunProvenance } from '../../types.js';
+import type { RunProvenance, SetupResult } from '../../types.js';
 import {
   createSandbox,
   collectLocalFiles,
@@ -26,6 +26,8 @@ import {
   verifyNoTestFiles,
   ENV_VAR_NAME_PATTERN,
   type SandboxManager,
+  type SandboxOptions,
+  type SandboxSnapshotHandle,
 } from '../../sandbox.js';
 import { AGENT_EVAL_VERSION } from '../../version.js';
 import type { DockerSandboxManager } from '../../docker-sandbox.js';
@@ -37,6 +39,8 @@ import {
   injectTranscriptContext,
   prepareNeutralWorkspace,
   resolveAgentApiKey,
+  AFTER_AGENT_GRACE_MS,
+  AFTER_AGENT_TIMEOUT_MS,
   NEUTRAL_WORKSPACE_ENV,
   EVAL_HELPER_PATH,
   JUDGE_TRANSCRIPT_FILE,
@@ -56,6 +60,7 @@ import {
   snapshotWorkspace,
   VERIFIER_PROTECTED_PATHS,
 } from '../verifier.js';
+import { leasePreparedFixture, type PreparedFixture, type PreparedFixtureLease } from '../shared-setup.js';
 import type { SandboxFile } from '../../sandbox.js';
 import { redactRunResult } from '../redact.js';
 import { getAgent } from '../registry.js';
@@ -225,12 +230,12 @@ export function assertAgentEnv(def: AgentDefinition, options: AgentRunOptions): 
  * Run install steps, reproducing the old per-step error wording.
  * Throws on final failure so the caller's catch turns it into an error result.
  */
-async function runInstallSteps(sandbox: AnySandbox, steps: InstallStep[]): Promise<void> {
+async function runInstallSteps(sandbox: AnySandbox, steps: InstallStep[], env?: Record<string, string>): Promise<void> {
   for (const step of steps) {
     const exec = (): Promise<CommandResult> =>
       step.kind === 'shell'
-        ? sandbox.runShell(step.script ?? '')
-        : sandbox.runCommand(step.cmd ?? '', step.args ?? []);
+        ? sandbox.runShell(step.script ?? '', env)
+        : sandbox.runCommand(step.cmd ?? '', step.args ?? [], env ? { env } : undefined);
 
     let result = await exec();
     // Optional single retry (the project `npm install` flakes occasionally).
@@ -328,14 +333,24 @@ async function validate(
   options: AgentRunOptions,
   judgeRuntime: JudgeRuntime,
   workspaceEnv: Record<string, string>,
-  usage: AgentRunResult['usage']
+  usage: AgentRunResult['usage'],
+  setupResult: SetupResult | undefined
 ): Promise<ValidationResults> {
   // The JUDGE's auth env is set on the eval process so EVAL.ts judge matchers can
   // re-invoke the agent in-sandbox (the vitest process inherits it to children).
   // By default the judge is the codegen agent+model; options.judge pins a fixed one.
-  const validationEnv = { ...judgeRuntime.authEnv, ...workspaceEnv };
+  const validationEnv = {
+    ...setupResult?.env,
+    ...setupResult?.validationEnv,
+    ...judgeRuntime.authEnv,
+    ...workspaceEnv,
+  };
+  await options.beforeValidation?.(sandbox);
   if (options.validation !== 'none') {
     await sandbox.uploadFiles(testFiles);
+    if (setupResult?.validationFiles) {
+      await sandbox.writeFiles(setupResult.validationFiles);
+    }
     await createVitestConfig(sandbox);
     await injectTranscriptContext(sandbox, transcript, def.o11yAgentName, options.model, usage);
     // Judge runtime: ship the eval helper, materialize the raw transcript as a
@@ -351,7 +366,9 @@ async function validate(
     }
     await sandbox.writeFiles(judgeFiles);
   }
-  return runValidation(sandbox, options.scripts ?? [], options.validation, validationEnv);
+  const results = await runValidation(sandbox, options.scripts ?? [], options.validation, validationEnv);
+  await options.afterValidation?.(sandbox);
+  return results;
 }
 
 /**
@@ -449,13 +466,38 @@ async function runOnce(
   // The separate verifier's sandbox, when options.verifier is 'separate'.
   let verifier: AnySandbox | null = null;
   let verifierStopped = false;
+  let setupResult: SetupResult | undefined;
+  let lease: PreparedFixtureLease | undefined;
+  let agentStarted = false;
+  let afterAgentRun: Promise<void> | undefined;
+  let sandboxStopping: Promise<void> | undefined;
+
+  const runAfterAgent = (target: AnySandbox): Promise<void> => {
+    const afterAgent = options.afterAgent;
+    if (!afterAgent || !agentStarted) return Promise.resolve();
+    afterAgentRun ??= withTimeout(
+      Promise.resolve().then(() => afterAgent(target)),
+      AFTER_AGENT_TIMEOUT_MS,
+      'afterAgent'
+    );
+    return afterAgentRun;
+  };
+
+  const stopAgentSandbox = (target: AnySandbox): Promise<void> =>
+    runAfterAgent(target)
+      .catch(() => {})
+      .then(() => target.stop());
 
   // --- abort wiring (identical to the old adapter) ---------------------------
   const abortHandler = () => {
     aborted = true;
     if (sandbox && !sandboxStopped) {
       sandboxStopped = true;
-      sandbox.stop().catch(() => {});
+      if (options.afterAgent) {
+        sandboxStopping = stopAgentSandbox(sandbox).catch(() => {});
+      } else {
+        sandbox.stop().catch(() => {});
+      }
     }
     if (verifier && !verifierStopped) {
       verifierStopped = true;
@@ -485,15 +527,32 @@ async function runOnce(
     //    on that shared lifetime — a sandbox-per-invocation change would make
     //    every judge assertion re-pay the canary exec. (With verifier: 'separate'
     //    the judge runs in the verifier instead, which pays the canary once.)
-    const sandboxOptions = {
-      timeout: options.timeout,
-      // `image` and `runtime` are mutually exclusive; keep the legacy runtime
-      // default unless the caller opted into an image.
-      ...(options.sandboxImage ? { image: options.sandboxImage } : { runtime: 'node24' as const }),
+    const sandboxOptions: SandboxOptions = {
+      timeout: options.timeout + (options.afterAgent ? AFTER_AGENT_GRACE_MS : 0),
+      ...sandboxSource(options),
       user: options.sandboxUser,
       backend: options.sandbox,
     };
-    sandbox = await createSandbox(sandboxOptions);
+    let prepared: PreparedFixture | undefined;
+    if (options.sharedSetup) {
+      assertSharedSetup(options);
+      lease = leasePreparedFixture(
+        JSON.stringify([options.sharedSetup, fixturePath, sandboxOptions]),
+        (signal) => prepareSharedFixture(def, options, sandboxOptions, workspaceFiles, signal)
+      );
+      try {
+        prepared = await lease.ready(options.signal);
+        sandbox = await createSandbox({
+          timeout: sandboxOptions.timeout,
+          snapshotId: prepared.snapshotId,
+          backend: options.sandbox,
+        });
+      } finally {
+        await lease.release();
+      }
+    } else {
+      sandbox = await createSandbox(sandboxOptions);
+    }
     provenance.sandboxBackend = sandbox.backend;
     if (sandbox.image) provenance.sandboxImage = sandbox.image;
     if (sandbox.username) provenance.sandboxUser = sandbox.username;
@@ -510,15 +569,22 @@ async function runOnce(
 
     // 3. Upload workspace, establish the git baseline, run user setup, relocate to
     //    the neutral workspace. (All agent-agnostic; unchanged shared helpers.)
-    await sandbox.uploadFiles(workspaceFiles);
-    await initGitAndCommit(sandbox);
-    if (options.setup) {
-      await options.setup(sandbox);
+    let neutralWorkspace;
+    if (prepared) {
+      sandbox.setWorkingDirectory(prepared.cwd);
+      neutralWorkspace = { cwd: prepared.cwd, env: prepared.env };
+      setupResult = prepared.setupResult;
+    } else {
+      await sandbox.uploadFiles(workspaceFiles);
+      await initGitAndCommit(sandbox);
+      if (options.setup) {
+        setupResult = (await options.setup(sandbox)) || undefined;
+      }
+      neutralWorkspace = await prepareNeutralWorkspace(sandbox);
     }
-    const neutralWorkspace = await prepareNeutralWorkspace(sandbox);
 
     // 4. SETUP from the definition: install (project deps + CLI) then config files.
-    await runInstallSteps(sandbox, def.install(options));
+    await runInstallSteps(sandbox, selectInstallSteps(def.install(options), options), setupResult?.env);
     await writeConfigFiles(sandbox, def, options);
     const agentCliVersion = await readAgentCliVersion(sandbox, def, options);
     if (agentCliVersion) provenance.agentCliVersion = agentCliVersion;
@@ -528,7 +594,11 @@ async function runOnce(
     //     (npm install of project deps re-runs idempotently; the CLI is the point.)
     const judgeRuntime = resolveJudgeRuntime(def, options);
     if (!judgeRuntime.isSelf) {
-      await runInstallSteps(sandbox, judgeRuntime.judgeDef.install(judgeRuntime.judgeOptions));
+      await runInstallSteps(
+        sandbox,
+        selectInstallSteps(judgeRuntime.judgeDef.install(judgeRuntime.judgeOptions), options),
+        setupResult?.env
+      );
       await writeConfigFiles(sandbox, judgeRuntime.judgeDef, judgeRuntime.judgeOptions);
     }
 
@@ -564,7 +634,8 @@ async function runOnce(
       // that must match the TOML config). Omitted entirely for agents without it.
       extra: def.runnerExtra?.(options),
     };
-    const runEnv = { ...options.agentEnv, ...def.authEnv(options), ...neutralWorkspace.env };
+    const runEnv = { ...setupResult?.env, ...options.agentEnv, ...def.authEnv(options), ...neutralWorkspace.env };
+    agentStarted = true;
     const nodeResult = await sandbox.runCommand('node', [RUNNER_PATH, JSON.stringify(input)], { env: runEnv });
 
     // 8. Read the runner's result (file → marker → throw-on-crash).
@@ -574,6 +645,7 @@ async function runOnce(
     observedModel = runnerResult.observedModel ?? undefined;
     modelRepair = runnerResult.modelRepair ?? undefined;
     usage = runnerResult.usage ?? undefined;
+    await runAfterAgent(sandbox);
 
     if (aborted) {
       return {
@@ -616,7 +688,7 @@ async function runOnce(
       // Shared verifier (the default): grade in the agent's own sandbox. With
       // protectedPaths set, tampering is only reported; grading is unchanged.
       const validationResults = await validate(
-        sandbox, testFiles, transcript, def, options, judgeRuntime, neutralWorkspace.env, usage
+        sandbox, testFiles, transcript, def, options, judgeRuntime, neutralWorkspace.env, usage, setupResult
       );
 
       // 11. Capture generated/deleted files (git diff).
@@ -679,9 +751,7 @@ async function runOnce(
     //      baseline, so they are already part of the agent's diff.
     await verifier.uploadFiles(workspaceFiles);
     await initGitAndCommit(verifier);
-    if (options.setup) {
-      await options.setup(verifier);
-    }
+    const verifierSetup = options.setup ? (await options.setup(verifier)) || undefined : undefined;
     const verifierWorkspace = await prepareNeutralWorkspace(verifier);
 
     //   e. Replay the agent's changes, minus protected paths.
@@ -689,10 +759,12 @@ async function runOnce(
 
     //   f. Fresh project dependencies, and the judge's CLI only when the eval
     //      can call the judge (a self-grading judge also re-runs run.mjs).
-    await runInstallSteps(verifier, projectInstallSteps(def.install(options)));
+    await runInstallSteps(verifier, projectInstallSteps(def.install(options)), verifierSetup?.env);
     if (options.validation !== 'none' && fixtureUsesJudge(allFiles)) {
       const { judgeDef, judgeOptions } = judgeRuntime;
-      await runInstallSteps(verifier, agentInstallSteps(judgeDef.install(judgeOptions)));
+      if (!options.agentPreinstalled) {
+        await runInstallSteps(verifier, agentInstallSteps(judgeDef.install(judgeOptions)), verifierSetup?.env);
+      }
       await writeConfigFiles(verifier, judgeDef, judgeOptions);
       if (judgeRuntime.isSelf) {
         await verifier.writeFiles({ [RUNNER_PATH]: runnerSource });
@@ -701,7 +773,7 @@ async function runOnce(
 
     //   g. Grade.
     const validationResults = await validate(
-      verifier, testFiles, transcript, def, options, judgeRuntime, verifierWorkspace.env, usage
+      verifier, testFiles, transcript, def, options, judgeRuntime, verifierWorkspace.env, usage, verifierSetup
     );
 
     return {
@@ -749,13 +821,105 @@ async function runOnce(
     if (options.signal) {
       options.signal.removeEventListener('abort', abortHandler);
     }
-    if (sandbox && !sandboxStopped) {
+    await lease?.release();
+    if (sandboxStopping) {
+      await sandboxStopping;
+    } else if (sandbox && !sandboxStopped) {
       sandboxStopped = true;
-      await sandbox.stop();
+      await stopAgentSandbox(sandbox);
     }
     if (verifier && !verifierStopped) {
       verifierStopped = true;
       await verifier.stop();
     }
+  }
+}
+
+function sandboxSource(options: AgentRunOptions): Pick<SandboxOptions, 'snapshotId' | 'image' | 'runtime'> {
+  if (options.sandboxSnapshot) return { snapshotId: options.sandboxSnapshot };
+  if (options.sandboxImage) return { image: options.sandboxImage };
+  return { runtime: 'node24' };
+}
+
+function selectInstallSteps(steps: InstallStep[], options: AgentRunOptions): InstallStep[] {
+  const project = !options.sharedSetup;
+  const agent = !options.agentPreinstalled;
+  if (project && agent) return steps;
+  if (!steps.some((step) => step.scope)) return project || agent ? steps : [];
+  return steps.filter((step) => (step.scope === 'project' ? project : agent));
+}
+
+function assertSharedSetup(options: AgentRunOptions): void {
+  if (resolveBackend({ backend: options.sandbox }) !== 'vercel') {
+    throw new Error('sharedSetup requires the Vercel sandbox backend');
+  }
+  if (options.sandboxUser) {
+    throw new Error('sharedSetup cannot be combined with sandboxUser');
+  }
+}
+
+type SnapshottableSandbox = AnySandbox & {
+  snapshot(options?: { expiration?: number }): Promise<SandboxSnapshotHandle>;
+};
+
+function canSnapshot(sandbox: AnySandbox): sandbox is SnapshottableSandbox {
+  return typeof (sandbox as Partial<SnapshottableSandbox>).snapshot === 'function';
+}
+
+const SHARED_SETUP_SNAPSHOT_EXPIRATION_MS = 24 * 60 * 60 * 1000;
+
+async function prepareSharedFixture(
+  def: AgentDefinition,
+  options: AgentRunOptions,
+  sandboxOptions: SandboxOptions,
+  workspaceFiles: SandboxFile[],
+  signal: AbortSignal
+): Promise<{ fixture: PreparedFixture; snapshot: SandboxSnapshotHandle }> {
+  const sandbox = await createSandbox(sandboxOptions);
+  const stop = () => {
+    sandbox.stop().catch(() => {});
+  };
+  signal.addEventListener('abort', stop, { once: true });
+  try {
+    if (signal.aborted) throw new Error('Aborted');
+    if (!canSnapshot(sandbox)) throw new Error('sharedSetup requires a sandbox that supports snapshots');
+    await sandbox.uploadFiles(workspaceFiles);
+    await initGitAndCommit(sandbox);
+    const setupResult = options.setup ? (await options.setup(sandbox)) || undefined : undefined;
+    const workspace = await prepareNeutralWorkspace(sandbox);
+    await runInstallSteps(sandbox, projectInstallSteps(def.install(options)), setupResult?.env);
+    await verifyNoTestFiles(sandbox);
+    if (signal.aborted) throw new Error('Aborted');
+    const snapshot = await sandbox.snapshot({ expiration: SHARED_SETUP_SNAPSHOT_EXPIRATION_MS });
+    if (signal.aborted) {
+      await snapshot.delete().catch(() => {});
+      throw new Error('Aborted');
+    }
+    return {
+      fixture: {
+        snapshotId: snapshot.snapshotId,
+        cwd: workspace.cwd,
+        env: workspace.env,
+        ...(setupResult ? { setupResult } : {}),
+      },
+      snapshot,
+    };
+  } catch (error) {
+    await sandbox.stop().catch(() => {});
+    throw error;
+  } finally {
+    signal.removeEventListener('abort', stop);
+  }
+}
+
+async function withTimeout(work: Promise<void>, timeoutMs: number, name: string): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${name} timed out after ${timeoutMs / 1000}s`)), timeoutMs);
+  });
+  try {
+    await Promise.race([work, timedOut]);
+  } finally {
+    clearTimeout(timer);
   }
 }

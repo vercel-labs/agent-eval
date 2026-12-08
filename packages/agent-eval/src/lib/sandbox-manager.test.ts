@@ -31,6 +31,7 @@ function fakeSandbox(name = 'sandbox-123') {
     writeFiles: vi.fn(async () => {}),
     stop: vi.fn(async () => {}),
     createUser: vi.fn(async (username: string) => fakeUser(username)),
+    snapshot: vi.fn(async () => ({ snapshotId: 'snap-1', delete: vi.fn(async () => {}) })),
   };
 }
 
@@ -186,6 +187,42 @@ describe('SandboxManager.create opt-in image and user', () => {
     expect(fake.stop).toHaveBeenCalledTimes(1);
   });
 
+  it('boots from a snapshot instead of a runtime or image when snapshotId is set', async () => {
+    const fake = fakeSandbox();
+    createVercelSandbox.mockResolvedValue(fake);
+
+    await SandboxManager.create({ snapshotId: 'snap-toolchain' });
+
+    const request = createVercelSandbox.mock.calls[0][0] as Record<string, unknown>;
+    expect(request.source).toEqual({ type: 'snapshot', snapshotId: 'snap-toolchain' });
+    expect(request).not.toHaveProperty('runtime');
+    expect(request).not.toHaveProperty('image');
+    expect(fake.runCommand).toHaveBeenCalledWith({ cmd: 'mkdir', args: ['-p', '/vercel/sandbox'], cwd: '/', detached: true });
+  });
+
+  it('refuses snapshotId together with an image or runtime before contacting the SDK', async () => {
+    await expect(SandboxManager.create({ snapshotId: 'snap-1', image: 'vercel/sandbox/node:24' })).rejects.toThrow(
+      /cannot be combined/
+    );
+    await expect(SandboxManager.create({ snapshotId: 'snap-1', runtime: 'node24' })).rejects.toThrow(/cannot be combined/);
+    expect(createVercelSandbox).not.toHaveBeenCalled();
+  });
+
+  it('snapshots the sandbox and hands back a handle that deletes the snapshot', async () => {
+    const fake = fakeSandbox();
+    const remove = vi.fn(async () => {});
+    fake.snapshot.mockResolvedValue({ snapshotId: 'snap-prepared', delete: remove });
+    createVercelSandbox.mockResolvedValue(fake);
+
+    const sandbox = await SandboxManager.create();
+    const snapshot = await sandbox.snapshot({ expiration: 1000 });
+
+    expect(fake.snapshot).toHaveBeenCalledWith({ expiration: 1000 });
+    expect(snapshot.snapshotId).toBe('snap-prepared');
+    await snapshot.delete();
+    expect(remove).toHaveBeenCalledTimes(1);
+  });
+
   it('refuses image together with runtime before contacting the SDK', async () => {
     await expect(SandboxManager.create({ image: 'vercel/sandbox/node:24', runtime: 'node24' })).rejects.toThrow(
       /mutually exclusive/
@@ -334,6 +371,22 @@ describe('createSandbox backend dispatch for opt-in options', () => {
       /only supported by the Vercel sandbox backend/
     );
     expect(createVercelSandbox).not.toHaveBeenCalled();
+  });
+
+  it('rejects snapshotId on the Docker backend', async () => {
+    await expect(createSandbox({ backend: 'docker', snapshotId: 'snap-1' })).rejects.toThrow(
+      /only supported by the Vercel sandbox backend/
+    );
+    expect(createVercelSandbox).not.toHaveBeenCalled();
+  });
+
+  it('forwards snapshotId to the Vercel backend', async () => {
+    await createSandbox({ backend: 'vercel', snapshotId: 'snap-1' });
+
+    expect((createVercelSandbox.mock.calls[0][0] as Record<string, unknown>).source).toEqual({
+      type: 'snapshot',
+      snapshotId: 'snap-1',
+    });
   });
 
   it('forwards image and user to the Vercel backend', async () => {

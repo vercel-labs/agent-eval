@@ -2,7 +2,7 @@
  * Agent interface and common types for all agents.
  */
 
-import type { JudgeConfig, ModelPolicy, ModelTier, RunProvenance, SetupFunction, SandboxBackend, ValidationMode, VerifierMode } from '../types.js';
+import type { JudgeConfig, ModelPolicy, ModelTier, RunProvenance, SandboxHook, SetupFunction, SandboxBackend, ValidationMode, VerifierMode } from '../types.js';
 import type { TokenUsage } from '../o11y/types.js';
 import type { AgentDefinition } from './plugin/contract.js';
 
@@ -72,6 +72,12 @@ export interface AgentRunOptions {
   /** Globs the agent must not change (see `ExperimentConfig.protectedPaths`).
    * Default undefined: no tampering report in shared mode. */
   protectedPaths?: string[];
+  afterAgent?: SandboxHook;
+  beforeValidation?: SandboxHook;
+  afterValidation?: SandboxHook;
+  sandboxSnapshot?: string;
+  agentPreinstalled?: boolean;
+  sharedSetup?: string;
 }
 
 /**

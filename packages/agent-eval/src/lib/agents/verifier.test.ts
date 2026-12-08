@@ -22,6 +22,8 @@ describe('VERIFIER_PROTECTED_PATHS', () => {
     '__agent_eval__/results.json',
     'node_modules/vitest/dist/index.js',
     'packages/app/node_modules/.bin/vitest',
+    '__eval__/measure.ts',
+    'src/__eval__/helpers/check.ts',
   ])('protects %s', (path) => {
     expect(isProtected(path)).toBe(true);
   });

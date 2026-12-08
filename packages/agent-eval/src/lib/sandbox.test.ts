@@ -90,6 +90,20 @@ describe('sandbox utilities', () => {
         'PROMPT.md',
       ]);
     });
+
+    it('holds back every file under an __eval__ directory until validation', () => {
+      const files: SandboxFile[] = [
+        { path: 'package.json', content: '{}' },
+        { path: '__eval__/measure.ts', content: 'measure' },
+        { path: 'src/__eval__/helpers/check.ts', content: 'check' },
+        { path: 'src/eval/notes.ts', content: 'not a test directory' },
+      ];
+
+      const { workspaceFiles, testFiles } = splitTestFiles(files);
+
+      expect(workspaceFiles.map((f) => f.path).sort()).toEqual(['package.json', 'src/eval/notes.ts']);
+      expect(testFiles.map((f) => f.path).sort()).toEqual(['__eval__/measure.ts', 'src/__eval__/helpers/check.ts']);
+    });
   });
 
   describe('constants', () => {

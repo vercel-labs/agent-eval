@@ -1029,4 +1029,132 @@ describe('runExperiment', () => {
       expect(signalAborted).toBe(true);
     });
   });
+
+  describe('lifecycle options', () => {
+    const fixtures: EvalFixture[] = [{ name: 'test-eval', path: '/fake/path', prompt: 'Test prompt', isModule: true }];
+    const baseConfig: ResolvedExperimentConfig = {
+      agent: 'claude-code',
+      model: 'sonnet',
+      evals: ['test-eval'],
+      runs: 1,
+      earlyExit: false,
+      scripts: [],
+      timeout: 600,
+      validation: 'vitest',
+      sandbox: 'auto',
+      copyFiles: 'none',
+    };
+    const mockAgent = (run: Agent['run']): Agent => ({
+      name: 'mock-agent',
+      displayName: 'Mock Agent',
+      getApiKeyEnvVar: () => 'MOCK_API_KEY',
+      getDefaultModel: () => 'mock-model',
+      run: vi.fn(run),
+    });
+    const run = (config: ResolvedExperimentConfig) =>
+      runExperiment({ config, fixtures, apiKey: 'test-key', resultsDir: TEST_DIR, experimentName: 'test-experiment' });
+
+    it('forwards hooks and sandbox source options to agent.run', async () => {
+      const agent = mockAgent(async () => ({ success: true, output: '', duration: 6000 }));
+      vi.spyOn(agentsIndex, 'getAgent').mockReturnValue(agent);
+      const afterAgent = async () => {};
+      const beforeValidation = async () => {};
+      const afterValidation = async () => {};
+
+      await run({
+        ...baseConfig,
+        afterAgent,
+        beforeValidation,
+        afterValidation,
+        sandboxSnapshot: 'snap-1',
+        agentPreinstalled: true,
+        sharedSetup: 'suite',
+      });
+
+      expect(agent.run).toHaveBeenCalledWith(
+        '/fake/path',
+        expect.objectContaining({
+          afterAgent,
+          beforeValidation,
+          afterValidation,
+          sandboxSnapshot: 'snap-1',
+          agentPreinstalled: true,
+          sharedSetup: 'suite',
+        })
+      );
+    });
+
+    it('does not retry a fast failure when retryFastFailures is false', async () => {
+      const agent = mockAgent(async () => ({ success: false, output: '', error: 'boom', duration: 10 }));
+      vi.spyOn(agentsIndex, 'getAgent').mockReturnValue(agent);
+
+      const results = await run({ ...baseConfig, retryFastFailures: false });
+
+      expect(agent.run).toHaveBeenCalledTimes(1);
+      expect(results.evals[0].runs[0].result.error).toBe('boom');
+    });
+
+    it('aborts in-flight runs on SIGINT and SIGTERM with abortOnSignal, and removes its listeners after', async () => {
+      const before = { SIGINT: process.listeners('SIGINT'), SIGTERM: process.listeners('SIGTERM') };
+      let started!: () => void;
+      const running = new Promise<void>((resolve) => (started = resolve));
+      const agent = mockAgent(
+        (_path, options) =>
+          new Promise((resolve) => {
+            started();
+            options.signal?.addEventListener('abort', () =>
+              resolve({ success: false, output: '', error: 'Aborted', duration: 10 })
+            );
+          })
+      );
+      vi.spyOn(agentsIndex, 'getAgent').mockReturnValue(agent);
+
+      const pending = run({ ...baseConfig, abortOnSignal: true });
+      await running;
+      const added = process.listeners('SIGTERM').filter((listener) => !before.SIGTERM.includes(listener));
+      expect(added).toHaveLength(1);
+      expect(process.listeners('SIGINT').filter((listener) => !before.SIGINT.includes(listener))).toEqual(added);
+      (added[0] as () => void)();
+      const results = await pending;
+
+      expect(results.evals[0].runs).toHaveLength(0);
+      expect(process.listeners('SIGINT')).toEqual(before.SIGINT);
+      expect(process.listeners('SIGTERM')).toEqual(before.SIGTERM);
+    });
+
+    it('leaves process signals alone without abortOnSignal', async () => {
+      const before = process.listeners('SIGINT');
+      let during: ReturnType<typeof process.listeners> = [];
+      const agent = mockAgent(async () => {
+        during = process.listeners('SIGINT');
+        return { success: true, output: '', duration: 6000 };
+      });
+      vi.spyOn(agentsIndex, 'getAgent').mockReturnValue(agent);
+
+      await run(baseConfig);
+
+      expect(during).toEqual(before);
+    });
+
+    it('waits for the agent to settle after a timeout when afterAgent is set', async () => {
+      let settled = false;
+      const agent = mockAgent(
+        (_path, options) =>
+          new Promise((resolve) => {
+            options.signal?.addEventListener('abort', () =>
+              setTimeout(() => {
+                settled = true;
+                resolve({ success: false, output: '', error: 'Aborted', duration: 100 });
+              }, 200)
+            );
+          })
+      );
+      vi.spyOn(agentsIndex, 'getAgent').mockReturnValue(agent);
+
+      const results = await run({ ...baseConfig, timeout: 0.1, afterAgent: async () => {} });
+
+      expect(settled).toBe(true);
+      expect(results.evals[0].runs[0].result.error).toContain('timed out');
+    });
+  });
 });
