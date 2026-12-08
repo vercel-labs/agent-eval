@@ -18,6 +18,7 @@ import type {
 } from './types.js';
 import type { AgentRunOptions } from './agents/types.js';
 import { assertRunRuntimeControls, getAgent, runCredentials } from './agents/index.js';
+import { AFTER_AGENT_GRACE_MS } from './agents/shared.js';
 import {
   formatReporterError,
   notifyExperimentComplete,
@@ -195,6 +196,9 @@ export async function runExperiment(
   for (const fixture of fixtures) {
     abortControllers.set(fixture.name, new AbortController());
   }
+  const abortAll = () => {
+    for (const controller of abortControllers.values()) controller.abort();
+  };
 
   // Build list of all attempts to run
   const attempts: EvalAttempt[] = [];
@@ -230,7 +234,7 @@ export async function runExperiment(
     const attemptController = new AbortController();
 
     // Propagate earlyExit abort to this attempt's controller
-    if (config.earlyExit) {
+    if (config.earlyExit || config.abortOnSignal) {
       controller.signal.addEventListener('abort', () => attemptController.abort(), { once: true });
     }
 
@@ -238,8 +242,7 @@ export async function runExperiment(
 
     const modelPolicy = config.modelPolicy ?? 'agent-default';
     const requestedModel = modelPolicy === 'native-default' ? undefined : config.model;
-    const agentResult = await Promise.race([
-      agent.run(fixture.path, {
+    const pendingAgent = agent.run(fixture.path, {
         prompt: config.editPrompt ? config.editPrompt(fixture.prompt) : fixture.prompt,
         model: requestedModel,
         modelPolicy,
@@ -259,16 +262,25 @@ export async function runExperiment(
         agentEnv: config.agentEnv,
         verifier: config.verifier,
         protectedPaths: config.protectedPaths,
-      }),
+        afterAgent: config.afterAgent,
+        beforeValidation: config.beforeValidation,
+        afterValidation: config.afterValidation,
+        sandboxSnapshot: config.sandboxSnapshot,
+        agentPreinstalled: config.agentPreinstalled,
+        sharedSetup: config.sharedSetup,
+      });
+    const agentResult = await Promise.race([
+      pendingAgent,
       new Promise<never>((_, reject) => {
         timeoutId = setTimeout(() => {
           attemptController.abort(); // Signal agent to clean up sandbox
           reject(new Error(`Eval timed out after ${config.timeout}s`));
         }, timeoutMs);
       }),
-    ]).catch((error) => {
+    ]).catch(async (error) => {
       // Convert timeout error to AgentResult format
       if (error instanceof Error && error.message.includes('timed out')) {
+        if (config.afterAgent) await settleWithin(pendingAgent, AFTER_AGENT_GRACE_MS);
         return {
           success: false,
           output: '',
@@ -337,6 +349,7 @@ export async function runExperiment(
       const result = await runAttempt(attempt);
 
       const isSuspiciouslyFast =
+        config.retryFastFailures !== false &&
         !result.aborted &&
         result.runData.result.status === 'failed' &&
         result.runData.result.duration < ANOMALY_THRESHOLD_S &&
@@ -398,7 +411,17 @@ export async function runExperiment(
     return result;
   };
 
-  const results = await Promise.all(attempts.map(runOne));
+  if (config.abortOnSignal) {
+    process.on('SIGINT', abortAll);
+    process.on('SIGTERM', abortAll);
+  }
+  let results: AttemptResult[];
+  try {
+    results = await Promise.all(attempts.map(runOne));
+  } finally {
+    process.off('SIGINT', abortAll);
+    process.off('SIGTERM', abortAll);
+  }
 
   // Group results by fixture, excluding aborted results
   const resultsByFixture = new Map<string, AttemptResult[]>();
@@ -526,6 +549,12 @@ export async function runSingleEval<T extends ResolvedExperimentConfig['model']>
     agentEnv?: ResolvedExperimentConfig['agentEnv'];
     verifier?: ResolvedExperimentConfig['verifier'];
     protectedPaths?: ResolvedExperimentConfig['protectedPaths'];
+    afterAgent?: ResolvedExperimentConfig['afterAgent'];
+    beforeValidation?: ResolvedExperimentConfig['beforeValidation'];
+    afterValidation?: ResolvedExperimentConfig['afterValidation'];
+    sandboxSnapshot?: ResolvedExperimentConfig['sandboxSnapshot'];
+    agentPreinstalled?: ResolvedExperimentConfig['agentPreinstalled'];
+    sharedSetup?: ResolvedExperimentConfig['sharedSetup'];
   }
 ): Promise<T extends Array<unknown> ? EvalRunData[] : EvalRunData> {
   const agentName = options.agent ?? 'vercel-ai-gateway/claude-code';
@@ -566,6 +595,12 @@ export async function runSingleEval<T extends ResolvedExperimentConfig['model']>
 		agentEnv: options.agentEnv,
 		verifier: options.verifier,
 		protectedPaths: options.protectedPaths,
+		afterAgent: options.afterAgent,
+		beforeValidation: options.beforeValidation,
+		afterValidation: options.afterValidation,
+		sandboxSnapshot: options.sandboxSnapshot,
+		agentPreinstalled: options.agentPreinstalled,
+		sharedSetup: options.sharedSetup,
 	});
 
     results.push(agentResultToEvalRunData(agentResult, { o11yAgentName }));
@@ -577,4 +612,15 @@ export async function runSingleEval<T extends ResolvedExperimentConfig['model']>
   }
 
   return results as T extends Array<unknown> ? EvalRunData[] : EvalRunData;
+}
+
+async function settleWithin(work: Promise<unknown>, timeoutMs: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([
+    work.catch(() => {}),
+    new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, timeoutMs);
+    }),
+  ]);
+  clearTimeout(timer);
 }

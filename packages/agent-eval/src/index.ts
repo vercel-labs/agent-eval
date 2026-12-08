@@ -16,6 +16,8 @@ export type {
   BrandConfig,
   Sandbox,
   SetupFunction,
+  SetupResult,
+  SandboxHook,
   RunCompleteContext,
   RunCompleteHook,
   ExperimentConfig,

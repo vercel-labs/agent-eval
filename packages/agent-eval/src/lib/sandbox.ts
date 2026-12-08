@@ -58,6 +58,8 @@ export const IGNORED_PATTERNS = [
  */
 export const TEST_FILE_PATTERNS = ['EVAL.ts', 'EVAL.tsx', 'PROMPT.md'];
 
+export const TEST_DIRECTORY_NAME = '__eval__';
+
 /** Names a sandbox command's environment variables may use. */
 export const ENV_VAR_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -91,6 +93,7 @@ export interface SandboxOptions {
    * Opt-in: when omitted commands run as the default account, as before.
    */
   user?: string;
+  snapshotId?: string;
   /** Sandbox backend to use. 'auto' will use Vercel if token present, else Docker. @default 'auto' */
   backend?: SandboxBackend | 'auto';
   /** Optional explicit Vercel auth token for sandbox API auth */
@@ -208,8 +211,15 @@ export class SandboxManager implements Sandbox {
     if (options.image && options.runtime) {
       throw new Error('SandboxOptions.image and SandboxOptions.runtime are mutually exclusive');
     }
+    if (options.snapshotId && (options.image || options.runtime)) {
+      throw new Error('SandboxOptions.snapshotId cannot be combined with image or runtime');
+    }
     const timeout = options.timeout ?? DEFAULT_SANDBOX_TIMEOUT;
-    const environment = options.image ? { image: options.image } : { runtime: options.runtime ?? 'node24' };
+    const environment = options.snapshotId
+      ? { source: { type: 'snapshot' as const, snapshotId: options.snapshotId } }
+      : options.image
+        ? { image: options.image }
+        : { runtime: options.runtime ?? 'node24' };
     const credentials = resolveVercelSandboxCredentials(options);
 
     const sandbox = await VercelSandbox.create({
@@ -229,7 +239,7 @@ export class SandboxManager implements Sandbox {
     try {
       if (options.user) {
         await manager.runAsUser(options.user);
-      } else if (options.image) {
+      } else if (options.image || options.snapshotId) {
         // Legacy runtimes ship with `/vercel/sandbox`; images boot with whatever
         // WORKDIR they define (the managed ones use `/vercel`), so the default
         // working directory has to be created before the first command uses it.
@@ -497,12 +507,22 @@ export class SandboxManager implements Sandbox {
     return isAbsolute(path) ? path : join(this._workingDirectory, path);
   }
 
+  async snapshot(options: { expiration?: number } = {}): Promise<SandboxSnapshotHandle> {
+    const snapshot = await this.sandbox.snapshot(options);
+    return { snapshotId: snapshot.snapshotId, delete: () => snapshot.delete() };
+  }
+
   /**
    * Stop and clean up the sandbox.
    */
   async stop(): Promise<void> {
     await this.sandbox.stop();
   }
+}
+
+export interface SandboxSnapshotHandle {
+  snapshotId: string;
+  delete(): Promise<void>;
 }
 
 function resolveVercelSandboxCredentials(options: SandboxOptions): {
@@ -600,6 +620,9 @@ export async function createSandbox(
           'the Docker backend selects its image from `runtime`.'
       );
     }
+    if (options.snapshotId) {
+      throw new Error('SandboxOptions.snapshotId is only supported by the Vercel sandbox backend');
+    }
     // `user` is intentionally ignored: the Docker backend already runs as the
     // unprivileged `node` user, which is what the option asks for.
     return DockerSandboxManager.create({
@@ -613,6 +636,7 @@ export async function createSandbox(
     runtime: options.runtime,
     image: options.image,
     user: options.user,
+    snapshotId: options.snapshotId,
   });
 }
 
@@ -720,7 +744,7 @@ export function splitTestFiles(files: SandboxFile[]): {
   for (const file of files) {
     const name = file.path.split('/').pop() ?? file.path;
 
-    if (isTestFilePattern(name)) {
+    if (isTestFilePattern(name) || file.path.split('/').includes(TEST_DIRECTORY_NAME)) {
       testFiles.push(file);
     } else {
       workspaceFiles.push(file);
@@ -737,7 +761,7 @@ export async function verifyNoTestFiles(
   sandbox: SandboxManager | DockerSandboxManager
 ): Promise<void> {
   const result = await sandbox.runShell(
-    "find . -path './node_modules' -prune  -o -name 'EVAL.ts' -print"
+    `find . -path './node_modules' -prune -o \\( -name 'EVAL.ts' -o -name 'EVAL.tsx' -o -name '${TEST_DIRECTORY_NAME}' \\) -print`
   );
 
   const foundTests = result.stdout.trim();
