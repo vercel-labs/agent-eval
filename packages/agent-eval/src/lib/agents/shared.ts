@@ -39,6 +39,10 @@ export const JUDGE_CONFIG_PATH = `${TRANSCRIPT_CONTEXT_DIR}/judge-config.json`;
  * from the codegen agent. When they match, the judge reuses the codegen run.mjs. */
 export const JUDGE_RUNNER_PATH = `${TRANSCRIPT_CONTEXT_DIR}/judge-run.mjs`;
 
+export const AFTER_AGENT_TIMEOUT_MS = 30_000;
+
+export const AFTER_AGENT_GRACE_MS = 45_000;
+
 /**
  * Resolve an agent's API key from the host env. Single source of truth shared by
  * the CLI (codegen agent) and the orchestrator (a pinned judge agent): the agent's

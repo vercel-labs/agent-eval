@@ -27,6 +27,8 @@ interface FingerprintableConfig {
   disableBundledSkills?: boolean;
   sandboxImage?: string;
   sandboxUser?: string;
+  sandboxSnapshot?: string;
+  agentPreinstalled?: true;
   agentFingerprint?: Record<string, unknown>;
   judge?: { agent?: string; model: string };
   agentEnvKeys?: string[];
@@ -39,6 +41,8 @@ interface ReuseCompatibilityInput {
   disableBundledSkills?: true;
   sandboxImage?: string;
   sandboxUser?: string;
+  sandboxSnapshot?: string;
+  agentPreinstalled?: true;
   agentFingerprint?: Record<string, unknown>;
   agentEnvKeys?: string[];
   verifier?: 'separate';
@@ -68,6 +72,13 @@ function verifierFingerprint(config: RunnableExperimentConfig): { verifier?: 'se
   if (config.protectedPaths && config.protectedPaths.length > 0) {
     input.protectedPaths = [...config.protectedPaths].sort();
   }
+  return input;
+}
+
+function sandboxSourceFingerprint(config: RunnableExperimentConfig): { sandboxSnapshot?: string; agentPreinstalled?: true } {
+  const input: { sandboxSnapshot?: string; agentPreinstalled?: true } = {};
+  if (config.sandboxSnapshot) input.sandboxSnapshot = config.sandboxSnapshot;
+  if (config.agentPreinstalled) input.agentPreinstalled = true;
   return input;
 }
 
@@ -113,6 +124,7 @@ export function fingerprintConfigInput(config: RunnableExperimentConfig): Finger
   if (config.sandboxUser) {
     input.sandboxUser = config.sandboxUser;
   }
+  Object.assign(input, sandboxSourceFingerprint(config));
   const agentFingerprint = agentFingerprintExtra(config);
   if (agentFingerprint && Object.keys(agentFingerprint).length > 0) {
     input.agentFingerprint = agentFingerprint;
@@ -140,6 +152,7 @@ export function computeReuseCompatibilityFingerprint(
   if (bundledSkillsIsolationApplies(config)) input.disableBundledSkills = true;
   if (config.sandboxImage) input.sandboxImage = config.sandboxImage;
   if (config.sandboxUser) input.sandboxUser = config.sandboxUser;
+  Object.assign(input, sandboxSourceFingerprint(config));
   const agentFingerprint = agentFingerprintExtra(config);
   if (agentFingerprint && Object.keys(agentFingerprint).length > 0) {
     input.agentFingerprint = agentFingerprint;

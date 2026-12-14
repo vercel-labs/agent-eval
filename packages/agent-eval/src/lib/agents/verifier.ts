@@ -21,7 +21,7 @@
 
 import { minimatch } from 'minimatch';
 import type { SandboxManager } from '../sandbox.js';
-import { TEST_FILE_PATTERNS } from '../sandbox.js';
+import { TEST_DIRECTORY_NAME, TEST_FILE_PATTERNS } from '../sandbox.js';
 import type { DockerSandboxManager } from '../docker-sandbox.js';
 import { isWorkspacePath, TRANSCRIPT_CONTEXT_DIR } from './shared.js';
 import type { InstallStep } from './plugin/contract.js';
@@ -38,6 +38,7 @@ type AnySandbox = SandboxManager | DockerSandboxManager;
  */
 export const VERIFIER_PROTECTED_PATHS: readonly string[] = [
   ...TEST_FILE_PATTERNS.map((name) => `**/${name}`),
+  `**/${TEST_DIRECTORY_NAME}/**`,
   '**/vitest.config.*',
   '**/vitest.workspace.*',
   `${TRANSCRIPT_CONTEXT_DIR}/**`,

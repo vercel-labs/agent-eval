@@ -192,6 +192,66 @@ describe('validateConfig', () => {
     expect(() => validateConfig({ agent: 'claude-code', agentEnv: { PORT: 3000 } })).toThrow('agentEnv.PORT');
   });
 
+  it('keeps lifecycle hooks and sandbox source options through validation and resolution', async () => {
+    const calls: string[] = [];
+    const resolved = resolveConfig(
+      validateConfig({
+        agent: 'claude-code',
+        afterAgent: async () => {
+          calls.push('afterAgent');
+        },
+        beforeValidation: async () => {
+          calls.push('beforeValidation');
+        },
+        afterValidation: async () => {
+          calls.push('afterValidation');
+        },
+        retryFastFailures: false,
+        sandboxSnapshot: 'snap-1',
+        agentPreinstalled: true,
+        sharedSetup: 'suite',
+        abortOnSignal: true,
+      })
+    );
+
+    expect(resolved).toMatchObject({
+      retryFastFailures: false,
+      sandboxSnapshot: 'snap-1',
+      agentPreinstalled: true,
+      sharedSetup: 'suite',
+      abortOnSignal: true,
+    });
+    const sandbox = {} as Parameters<NonNullable<typeof resolved.afterAgent>>[0];
+    await resolved.afterAgent?.(sandbox);
+    await resolved.beforeValidation?.(sandbox);
+    await resolved.afterValidation?.(sandbox);
+    expect(calls).toEqual(['afterAgent', 'beforeValidation', 'afterValidation']);
+
+    const defaults = resolveConfig(validateConfig({ agent: 'claude-code' }));
+    for (const key of [
+      'afterAgent',
+      'beforeValidation',
+      'afterValidation',
+      'retryFastFailures',
+      'sandboxSnapshot',
+      'agentPreinstalled',
+      'sharedSetup',
+      'abortOnSignal',
+    ] as const) {
+      expect(defaults[key]).toBeUndefined();
+    }
+  });
+
+  it('rejects sandboxSnapshot with sandboxImage and sharedSetup with sandboxUser', () => {
+    expect(() =>
+      validateConfig({ agent: 'claude-code', sandboxSnapshot: 'snap-1', sandboxImage: 'vercel/sandbox/node:24' })
+    ).toThrow('sandboxSnapshot: cannot be combined with sandboxImage');
+    expect(() => validateConfig({ agent: 'claude-code', sharedSetup: 'suite', sandboxUser: 'agent' })).toThrow(
+      'sharedSetup: cannot be combined with sandboxUser'
+    );
+    expect(() => validateConfig({ agent: 'claude-code', sharedSetup: '' })).toThrow('sharedSetup');
+  });
+
   it('keeps verifier and protectedPaths through validation and resolution', () => {
     const resolved = resolveConfig(
       validateConfig({ agent: 'claude-code', verifier: 'separate', protectedPaths: ['fixtures/**'] })

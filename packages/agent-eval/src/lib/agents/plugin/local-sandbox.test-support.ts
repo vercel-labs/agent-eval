@@ -14,7 +14,7 @@
  */
 
 import { spawn, type ChildProcess } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync, statSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import type { CommandResult, SandboxBackend, SandboxFile } from '../../sandbox.js';
@@ -37,9 +37,24 @@ export interface LocalSandboxOptions {
    * such as `git`.
    */
   userBinFirst?: boolean;
+  restore?: LocalSnapshot;
+}
+
+export interface LocalSnapshot {
+  snapshotId: string;
+  root: string;
+  sourceRoot: string;
+  deleted: boolean;
+  delete(): Promise<void>;
 }
 
 let counter = 0;
+
+const localSnapshots = new Map<string, LocalSnapshot>();
+
+export function localSnapshot(snapshotId: string | undefined): LocalSnapshot | undefined {
+  return snapshotId ? localSnapshots.get(snapshotId) : undefined;
+}
 
 export class LocalSandbox {
   readonly root: string;
@@ -53,6 +68,7 @@ export class LocalSandbox {
   private readonly running = new Set<ChildProcess>();
   private readonly home: string;
   private readonly path: string;
+  private readonly sourceRoot: string | undefined;
   private cwd: string;
 
   constructor(options: LocalSandboxOptions = {}) {
@@ -67,6 +83,10 @@ export class LocalSandbox {
     this.username = options.username;
     this.home = join(this.root, 'home');
     this.cwd = join(this.root, 'workspace');
+    if (options.restore) {
+      cpSync(options.restore.root, this.root, { recursive: true });
+      this.sourceRoot = options.restore.sourceRoot;
+    }
     mkdirSync(this.home, { recursive: true });
     mkdirSync(this.cwd, { recursive: true });
     const hostPath = process.env.PATH ?? '';
@@ -84,7 +104,31 @@ export class LocalSandbox {
   }
 
   setWorkingDirectory(path: string): void {
-    this.cwd = path;
+    this.cwd = this.translate(path);
+  }
+
+  async snapshot(): Promise<LocalSnapshot> {
+    if (this.stopped) throw new Error(`sandbox ${this.sandboxId} is stopped`);
+    const root = mkdtempSync(join(tmpdir(), 'agent-eval-local-snapshot-'));
+    cpSync(this.root, root, { recursive: true });
+    await this.stop();
+    const snapshot: LocalSnapshot = {
+      snapshotId: `local-snapshot-${++counter}`,
+      root,
+      sourceRoot: this.sourceRoot ?? this.root,
+      deleted: false,
+      async delete() {
+        snapshot.deleted = true;
+        rmSync(root, { recursive: true, force: true });
+      },
+    };
+    localSnapshots.set(snapshot.snapshotId, snapshot);
+    return snapshot;
+  }
+
+  private translate(path: string): string {
+    if (!this.sourceRoot || !path.startsWith(this.sourceRoot)) return path;
+    return this.root + path.slice(this.sourceRoot.length);
   }
 
   async runCommand(
@@ -93,7 +137,7 @@ export class LocalSandbox {
     options: { env?: Record<string, string>; cwd?: string } = {}
   ): Promise<CommandResult> {
     if (this.stopped) throw new Error(`sandbox ${this.sandboxId} is stopped`);
-    const cwd = options.cwd ?? this.cwd;
+    const cwd = options.cwd ? this.translate(options.cwd) : this.cwd;
     this.commands.push({ cmd, args: [...args], ...(options.env ? { env: { ...options.env } } : {}), cwd });
     // Asynchronous, like the real sandboxes: a command that hangs must not block
     // the host, so host-side timeouts can be tested.
@@ -130,7 +174,7 @@ export class LocalSandbox {
   }
 
   private resolve(path: string): string {
-    return isAbsolute(path) ? path : join(this.cwd, path);
+    return isAbsolute(path) ? this.translate(path) : join(this.cwd, path);
   }
 
   async readFile(path: string): Promise<string> {

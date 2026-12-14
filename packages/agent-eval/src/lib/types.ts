@@ -86,11 +86,19 @@ export interface Sandbox {
   setWorkingDirectory(path: string): void;
 }
 
+export interface SetupResult {
+  env?: Record<string, string>;
+  validationFiles?: Record<string, string>;
+  validationEnv?: Record<string, string>;
+}
+
 /**
  * Setup function that runs before the agent starts.
  * Receives a sandbox instance for pre-configuration.
  */
-export type SetupFunction = (sandbox: Sandbox) => Promise<void>;
+export type SetupFunction = (sandbox: Sandbox) => Promise<SetupResult | void>;
+
+export type SandboxHook = (sandbox: Sandbox) => Promise<void>;
 
 export interface RunCompleteContext {
   fixture: EvalFixture;
@@ -247,6 +255,15 @@ export interface ExperimentConfig {
    * @default undefined — no tampering report in shared mode.
    */
   protectedPaths?: string[];
+
+  afterAgent?: SandboxHook;
+  beforeValidation?: SandboxHook;
+  afterValidation?: SandboxHook;
+  retryFastFailures?: boolean;
+  sandboxSnapshot?: string;
+  agentPreinstalled?: boolean;
+  sharedSetup?: string;
+  abortOnSignal?: boolean;
 }
 
 /**
@@ -338,6 +355,14 @@ export interface ResolvedExperimentConfig {
   agentEnv?: Record<string, string>;
   verifier?: VerifierMode;
   protectedPaths?: string[];
+  afterAgent?: SandboxHook;
+  beforeValidation?: SandboxHook;
+  afterValidation?: SandboxHook;
+  retryFastFailures?: boolean;
+  sandboxSnapshot?: string;
+  agentPreinstalled?: boolean;
+  sharedSetup?: string;
+  abortOnSignal?: boolean;
 }
 
 /**
@@ -369,6 +394,14 @@ export interface RunnableExperimentConfig {
   agentEnv?: Record<string, string>;
   verifier?: VerifierMode;
   protectedPaths?: string[];
+  afterAgent?: SandboxHook;
+  beforeValidation?: SandboxHook;
+  afterValidation?: SandboxHook;
+  retryFastFailures?: boolean;
+  sandboxSnapshot?: string;
+  agentPreinstalled?: boolean;
+  sharedSetup?: string;
+  abortOnSignal?: boolean;
 }
 
 /**

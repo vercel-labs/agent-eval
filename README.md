@@ -90,6 +90,7 @@ evals/
   create-button-component/
     PROMPT.md           # Task for the agent
     EVAL.ts             # Tests to verify success (or EVAL.tsx for JSX)
+    __eval__/           # Optional test helpers, hidden from the agent like EVAL.ts
     package.json        # Your framework as a dependency
     src/                # Starter code
 ```
@@ -128,6 +129,8 @@ test('project builds', () => {
 ```
 
 Use **EVAL.tsx** when your tests require JSX syntax (React Testing Library, component rendering). You only need one eval file per fixture -- choose `.tsx` if any test needs JSX.
+
+Files in an `__eval__/` directory, at any depth, are treated like `EVAL.ts`: they're held back until validation, so `EVAL.ts` can import helpers the agent never sees.
 
 ### Asserting on agent behavior
 
@@ -275,11 +278,17 @@ const config: ExperimentConfig = {
   // evals: ['specific-eval'],
   // evals: (name) => name.startsWith('api-'),
 
-  // Setup function for sandbox pre-configuration
+  // Setup function for sandbox pre-configuration. It can return env and
+  // validation files (see "Setup results and lifecycle hooks").
   setup: async (sandbox) => {
     await sandbox.writeFiles({ '.env': 'API_KEY=test' });
     await sandbox.runCommand('npm', ['run', 'setup']);
   },
+
+  // Lifecycle hooks (default: none). See "Setup results and lifecycle hooks".
+  // afterAgent: async (sandbox) => {},
+  // beforeValidation: async (sandbox) => {},
+  // afterValidation: async (sandbox) => {},
 
   // Rewrite the prompt before running
   editPrompt: (prompt) => `Use the skill.\n\n${prompt}`,
@@ -333,6 +342,17 @@ const config: ExperimentConfig = {
   // See "Separate verifier".
   // verifier: 'separate',
   // protectedPaths: ['fixtures/**'],
+
+  // Boot from a prepared snapshot and share fixture setup across runs
+  // (default: off). See "Shared setup and sandbox snapshots".
+  // sandboxSnapshot: 'snap_...',
+  // agentPreinstalled: true,
+  // sharedSetup: 'my-suite',
+
+  // Abort in-flight runs on SIGINT/SIGTERM (default: false), and turn off the
+  // retry of runs that fail in under 5 seconds (default: true).
+  // abortOnSignal: true,
+  // retryFastFailures: false,
 };
 
 export default config;
@@ -554,7 +574,7 @@ With `verifier: 'separate'`, once the agent finishes:
 4. Project dependencies are installed fresh. The agent CLI is installed only when a fixture file imports `@vercel/agent-eval/eval`, so judge matchers can run.
 5. The tests, vitest config, transcript context, and judge files are uploaded, validation runs, and the verifier is stopped.
 
-Changes to protected paths are never applied in the verifier. These are always protected: `EVAL.ts`, `EVAL.tsx`, and `PROMPT.md` anywhere in the tree, `vitest.config.*` and `vitest.workspace.*`, `__agent_eval__/**`, and `node_modules` (exported as `VERIFIER_PROTECTED_PATHS`). `protectedPaths` adds your own globs, relative to the workspace root. Every protected path the agent changed is listed, sorted, in `result.tampering`. The result also records `verifier: 'separate'` and the `verifierSandboxId`.
+Changes to protected paths are never applied in the verifier. These are always protected: `EVAL.ts`, `EVAL.tsx`, and `PROMPT.md` anywhere in the tree, `vitest.config.*` and `vitest.workspace.*`, `__eval__/**` and `__agent_eval__/**`, and `node_modules` (exported as `VERIFIER_PROTECTED_PATHS`). `protectedPaths` adds your own globs, relative to the workspace root. Every protected path the agent changed is listed, sorted, in `result.tampering`. The result also records `verifier: 'separate'` and the `verifierSandboxId`.
 
 Things to know:
 
@@ -570,6 +590,67 @@ Things to know:
 `protectedPaths` also works with the default shared verifier, where it only reports: protected paths the agent changed are listed in `result.tampering` and graded as the agent left them. Files that install steps create before the agent runs are never reported.
 
 Both backends support the separate verifier. `verifier: 'separate'` and `protectedPaths` are part of the result-reuse fingerprint, but only when set, so `verifier: 'shared'` keeps existing cached results.
+
+### Setup results and lifecycle hooks
+
+`setup` can return values for the rest of the run:
+
+```typescript
+const config: ExperimentConfig = {
+  agent: 'vercel-ai-gateway/claude-code',
+  setup: async (sandbox) => {
+    const baseline = await measure(sandbox);
+    return {
+      env: { NEXT_TELEMETRY_DISABLED: '1' },
+      validationEnv: { BASELINE: JSON.stringify(baseline) },
+      validationFiles: { 'EVAL.ts': bundledEval },
+    };
+  },
+  afterAgent: async (sandbox) => {
+    await saveArtifacts(await sandbox.readFile('.next/trace'));
+  },
+  beforeValidation: async (sandbox) => {},
+  afterValidation: async (sandbox) => {},
+};
+```
+
+- `env` is set on install steps, the agent, and validation. The agent's auth variables, `agentEnv`, and the workspace identity variables win over it.
+- `validationEnv` is set on validation only.
+- `validationFiles` are written after the eval files are uploaded and before vitest runs, so they can replace `EVAL.ts`.
+
+The hooks receive the sandbox at fixed points of a run:
+
+- `afterAgent` runs in the agent's sandbox once the agent exits, including when it fails, times out, or is aborted, and before the sandbox stops. It's bounded at 30 seconds, and the sandbox gets 45 extra seconds of lifetime when it's set. If it rejects, a run that would otherwise be graded fails with its error. After a timeout, the run waits up to 45 seconds for it before the result is recorded.
+- `beforeValidation` and `afterValidation` run around grading, in the sandbox that grades (the verifier with `verifier: 'separate'`). They don't run when the agent failed.
+
+Hooks and setup results are not part of the result-reuse fingerprint, the same as `setup`.
+
+### Shared setup and sandbox snapshots
+
+Expensive setup can run once instead of once per run. These options are Vercel backend only and unset by default.
+
+```typescript
+const config: ExperimentConfig = {
+  agent: 'vercel-ai-gateway/codex',
+  sandbox: 'vercel',
+  sandboxSnapshot: process.env.TOOLCHAIN_SNAPSHOT_ID,
+  agentPreinstalled: true,
+  sharedSetup: 'upgrade-suite',
+  setup: prepareFixture,
+};
+```
+
+- `sandboxSnapshot` boots every sandbox, including a separate verifier, from a Vercel Sandbox snapshot instead of the legacy runtime. It can't be combined with `sandboxImage`.
+- `agentPreinstalled` skips the agent CLI install steps, for the codegen agent and a pinned judge, because the sandbox already has them (for example from `sandboxSnapshot`). Project dependencies are still installed. It relies on install steps marked with `scope`, as the built-in agents do.
+- `sharedSetup` prepares each fixture once per key. The fixture upload, git baseline, `setup`, and project install run in one sandbox, which is snapshotted. Every run of that fixture with the same key forks from the snapshot, including runs from other experiments in the same `agent-eval` process, and then installs the agent CLI and runs. The snapshot is deleted once every run waiting for it has forked, and later runs prepare again. Experiments that share a key must share their `setup`, since only the first one runs. A failed preparation fails every run waiting for it. `sharedSetup` can't be combined with `sandboxUser`.
+
+`sandboxSnapshot` and `agentPreinstalled` are part of the result-reuse fingerprint, but only when set. `sharedSetup` is not, since it doesn't change what a run measures.
+
+### Stopping a run
+
+With `abortOnSignal: true`, SIGINT and SIGTERM abort every in-flight run instead of exiting the process, so sandboxes stop and `afterAgent` still runs. Aborted runs are left out of the results, as with `earlyExit`.
+
+Runs that fail in under 5 seconds are retried with backoff, because that's usually an infra error. Set `retryFastFailures: false` when a fast failure is a real result.
 
 ### Run research evals with fx
 
@@ -967,7 +1048,7 @@ Reporters configured in an experiment file are called by every command that runs
 
 ## Result Reuse
 
-The framework computes a SHA-256 fingerprint for each (eval, config) pair. The fingerprint covers all eval directory files and result-affecting config including `agent`, `model`, `scripts`, `timeout`, `earlyExit`, `runs`, `webResearch`, `disableBundledSkills`, `sandboxImage`, `sandboxUser`, the key names (not values) of `agentEnv`, `verifier: 'separate'`, `protectedPaths`, and a pinned `judge`.
+The framework computes a SHA-256 fingerprint for each (eval, config) pair. The fingerprint covers all eval directory files and result-affecting config including `agent`, `model`, `scripts`, `timeout`, `earlyExit`, `runs`, `webResearch`, `disableBundledSkills`, `sandboxImage`, `sandboxUser`, `sandboxSnapshot`, `agentPreinstalled`, the key names (not values) of `agentEnv`, `verifier: 'separate'`, `protectedPaths`, and a pinned `judge`.
 
 On subsequent runs, evals with a matching fingerprint and a valid cached result (at least one passing run) are skipped automatically. This means:
 

@@ -440,6 +440,30 @@ describe('default-config fingerprint stability', () => {
     expect(computeReuseCompatibilityFingerprint({ ...baseConfig, agentEnv: {} })).toBeUndefined();
   });
 
+  it('hashes sandboxSnapshot and agentPreinstalled only when set, and never the lifecycle hooks or sharedSetup', () => {
+    const evalDir = createEvalDir('golden', GOLDEN_FILES);
+    const golden = 'd013779dc3c43d42b802322db7c7c3e814ae4c8ae8925fa8ba3388726f43e4ac';
+    const hooks = {
+      afterAgent: async () => {},
+      beforeValidation: async () => {},
+      afterValidation: async () => {},
+      sharedSetup: 'suite',
+      retryFastFailures: false,
+      abortOnSignal: true,
+    };
+
+    expect(computeFingerprint(evalDir, { ...baseConfig, ...hooks })).toBe(golden);
+    expect(computeFingerprint(evalDir, { ...baseConfig, agentPreinstalled: false })).toBe(golden);
+    expect(computeReuseCompatibilityFingerprint({ ...baseConfig, ...hooks })).toBeUndefined();
+
+    const snapshot = computeFingerprint(evalDir, { ...baseConfig, sandboxSnapshot: 'snap-1' });
+    const otherSnapshot = computeFingerprint(evalDir, { ...baseConfig, sandboxSnapshot: 'snap-2' });
+    const preinstalled = computeFingerprint(evalDir, { ...baseConfig, agentPreinstalled: true });
+    expect(new Set([golden, snapshot, otherSnapshot, preinstalled]).size).toBe(4);
+    expect(computeReuseCompatibilityFingerprint({ ...baseConfig, sandboxSnapshot: 'snap-1' })).toMatch(/^[a-f0-9]{64}$/);
+    expect(computeReuseCompatibilityFingerprint({ ...baseConfig, agentPreinstalled: true })).toMatch(/^[a-f0-9]{64}$/);
+  });
+
   it('hashes the separate verifier and protected paths only when set', () => {
     const evalDir = createEvalDir('golden', GOLDEN_FILES);
     const golden = 'd013779dc3c43d42b802322db7c7c3e814ae4c8ae8925fa8ba3388726f43e4ac';

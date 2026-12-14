@@ -97,6 +97,14 @@ const experimentConfigSchema = z.object({
     .optional(),
   verifier: z.enum(['shared', 'separate']).optional(),
   protectedPaths: z.array(z.string().min(1)).optional(),
+  afterAgent: z.function().optional(),
+  beforeValidation: z.function().optional(),
+  afterValidation: z.function().optional(),
+  retryFastFailures: z.boolean().optional(),
+  sandboxSnapshot: z.string().min(1).optional(),
+  agentPreinstalled: z.boolean().optional(),
+  sharedSetup: z.string().min(1).optional(),
+  abortOnSignal: z.boolean().optional(),
 });
 
 function isReporter(value: unknown): value is Reporter {
@@ -122,6 +130,14 @@ export function validateConfig(config: unknown): ExperimentConfig {
       .map((issue) => `  - ${issue.path.join('.')}: ${issue.message}`)
       .join('\n');
     throw new Error(`Invalid experiment configuration:\n${errors}`);
+  }
+
+  const conflicts = [
+    result.data.sandboxSnapshot && result.data.sandboxImage ? '  - sandboxSnapshot: cannot be combined with sandboxImage' : '',
+    result.data.sharedSetup && result.data.sandboxUser ? '  - sharedSetup: cannot be combined with sandboxUser' : '',
+  ].filter(Boolean);
+  if (conflicts.length > 0) {
+    throw new Error(`Invalid experiment configuration:\n${conflicts.join('\n')}`);
   }
 
   return result.data as ExperimentConfig;
@@ -170,6 +186,14 @@ export function resolveConfig(config: ExperimentConfig): ResolvedExperimentConfi
     agentEnv: config.agentEnv,
     verifier: config.verifier,
     protectedPaths: config.protectedPaths,
+    afterAgent: config.afterAgent,
+    beforeValidation: config.beforeValidation,
+    afterValidation: config.afterValidation,
+    retryFastFailures: config.retryFastFailures,
+    sandboxSnapshot: config.sandboxSnapshot,
+    agentPreinstalled: config.agentPreinstalled,
+    sharedSetup: config.sharedSetup,
+    abortOnSignal: config.abortOnSignal,
   };
 }
 
