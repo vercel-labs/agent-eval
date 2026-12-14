@@ -1,5 +1,11 @@
 # @vercel/agent-eval
 
+## 3.1.0
+
+### Minor Changes
+
+- [#227](https://github.com/vercel-labs/agent-eval/pull/227) [`866e938`](https://github.com/vercel-labs/agent-eval/commit/866e938e41077fd8222e3e8527262b03770e08a6) Thanks [@R-Taneja](https://github.com/R-Taneja)! - Add lifecycle hooks, setup results, and shared fixture snapshots
+
 ## 3.0.0
 
 ### Major Changes
