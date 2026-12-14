@@ -10,6 +10,7 @@ vi.mock('../../sandbox.js', async (importOriginal) => ({
 }));
 
 import { runWithDefinition } from './orchestrator.js';
+import { REDACTED } from '../redact.js';
 import { LocalSandbox, localSnapshot, writeTestRunner, type LocalSnapshot } from './local-sandbox.test-support.js';
 import type { AgentDefinition, InstallStep } from './contract.js';
 import type { AgentRunOptions } from '../types.js';
@@ -148,6 +149,85 @@ describe('run lifecycle', () => {
       expect(result.testResult?.output).not.toContain('FAIL');
       expect(result.success).toBe(true);
       expect(lines(sandboxes[0], '.project-installs')).toEqual(['from-setup']);
+    });
+
+    const SETUP_TOKEN = 'setup-token-0123456789abcdef';
+    const VALIDATION_TOKEN = 'validation-token-0123456789abcdef';
+    const LEAK_AGENT = `
+      ${WRITE_ANSWER}
+      result.output = 'agent sees ' + process.env.SETUP_TOKEN;
+      result.transcript = JSON.stringify({ type: 'tool_result', content: 'env ' + process.env.SETUP_TOKEN });
+      fs.writeFileSync('leak.txt', process.env.SETUP_TOKEN);
+    `;
+    const leakGrader = () =>
+      writeGrader([ANSWER_CHECK, 'echo "grader sees $SETUP_TOKEN $VALIDATION_TOKEN"']);
+    const leakSetup = async (): Promise<SetupResult> => ({
+      env: { SETUP_TOKEN },
+      validationEnv: { VALIDATION_TOKEN },
+    });
+    const fileText = (content: unknown): string => Buffer.from(content as Buffer | string).toString('utf-8');
+
+    it('redacts setup env and validationEnv values from agent output, generated files, and validation output', async () => {
+      const result = await runWithDefinition(definition(LEAK_AGENT, leakGrader()), fixtureDir, {
+        ...options,
+        setup: leakSetup,
+      });
+
+      expect(result.success).toBe(true);
+      expect(result.output).toContain(`agent sees ${REDACTED}`);
+      expect(result.transcript).toContain(`env ${REDACTED}`);
+      expect(result.testResult?.output).toContain(`grader sees ${REDACTED} ${REDACTED}`);
+      expect(fileText(result.generatedFiles?.['leak.txt'])).toBe(REDACTED);
+      const serialized = JSON.stringify(result);
+      expect(serialized).not.toContain(SETUP_TOKEN);
+      expect(serialized).not.toContain(VALIDATION_TOKEN);
+    });
+
+    it('redacts setup env values from the error when the agent fails', async () => {
+      const agent = `result.ok = false; result.agentExitCode = 1; result.error = 'agent failed with ' + process.env.SETUP_TOKEN;`;
+
+      const result = await runWithDefinition(definition(agent, leakGrader()), fixtureDir, {
+        ...options,
+        setup: leakSetup,
+      });
+
+      expect(result.success).toBe(false);
+      expect(result.error).toContain(`agent failed with ${REDACTED}`);
+      expect(JSON.stringify(result)).not.toContain(SETUP_TOKEN);
+    });
+
+    it('redacts values from the separate verifier setup', async () => {
+      let calls = 0;
+      const verifierToken = 'verifier-token-0123456789abcdef';
+      const setup = async (): Promise<SetupResult> =>
+        calls++ === 0
+          ? { env: { SETUP_TOKEN }, validationEnv: { VALIDATION_TOKEN } }
+          : { env: { SETUP_TOKEN }, validationEnv: { VALIDATION_TOKEN: verifierToken } };
+
+      const result = await runWithDefinition(definition(LEAK_AGENT, leakGrader()), fixtureDir, {
+        ...options,
+        setup,
+        verifier: 'separate',
+      });
+
+      expect(result.success).toBe(true);
+      expect(calls).toBe(2);
+      expect(result.testResult?.output).toContain(`grader sees ${REDACTED} ${REDACTED}`);
+      expect(JSON.stringify(result)).not.toContain(verifierToken);
+    });
+
+    it('redacts values from a shared setup preparation', async () => {
+      const result = await runWithDefinition(definition(LEAK_AGENT, leakGrader()), fixtureDir, {
+        ...options,
+        setup: leakSetup,
+        sharedSetup: 'redaction',
+      });
+
+      expect(result.success).toBe(true);
+      expect(result.testResult?.output).toContain(`grader sees ${REDACTED} ${REDACTED}`);
+      const serialized = JSON.stringify(result);
+      expect(serialized).not.toContain(SETUP_TOKEN);
+      expect(serialized).not.toContain(VALIDATION_TOKEN);
     });
 
     it('keeps __eval__ directories out of the workspace until validation', async () => {

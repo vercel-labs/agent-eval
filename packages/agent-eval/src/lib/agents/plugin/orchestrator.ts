@@ -444,15 +444,17 @@ export async function runWithDefinition(
     agentEvalVersion: AGENT_EVAL_VERSION,
     sandboxBackend: resolveBackend({ backend: options.sandbox }),
   };
-  const result = { ...(await runOnce(def, fixturePath, options, provenance)), provenance };
-  return redactRunResult(result, runCredentials(def, options));
+  const setupSecrets: string[] = [];
+  const result = { ...(await runOnce(def, fixturePath, options, provenance, setupSecrets)), provenance };
+  return redactRunResult(result, [...runCredentials(def, options), ...setupSecrets]);
 }
 
 async function runOnce(
   def: AgentDefinition,
   fixturePath: string,
   options: AgentRunOptions,
-  provenance: RunProvenance
+  provenance: RunProvenance,
+  setupSecrets: string[]
 ): Promise<AgentRunResult> {
   const startTime = Date.now();
   let sandbox: AnySandbox | null = null;
@@ -582,6 +584,7 @@ async function runOnce(
       }
       neutralWorkspace = await prepareNeutralWorkspace(sandbox);
     }
+    setupSecrets.push(...setupResultValues(setupResult));
 
     // 4. SETUP from the definition: install (project deps + CLI) then config files.
     await runInstallSteps(sandbox, selectInstallSteps(def.install(options), options), setupResult?.env);
@@ -752,6 +755,7 @@ async function runOnce(
     await verifier.uploadFiles(workspaceFiles);
     await initGitAndCommit(verifier);
     const verifierSetup = options.setup ? (await options.setup(verifier)) || undefined : undefined;
+    setupSecrets.push(...setupResultValues(verifierSetup));
     const verifierWorkspace = await prepareNeutralWorkspace(verifier);
 
     //   e. Replay the agent's changes, minus protected paths.
@@ -922,4 +926,8 @@ async function withTimeout(work: Promise<void>, timeoutMs: number, name: string)
   } finally {
     clearTimeout(timer);
   }
+}
+
+function setupResultValues(setupResult: SetupResult | undefined): string[] {
+  return [...Object.values(setupResult?.env ?? {}), ...Object.values(setupResult?.validationEnv ?? {})];
 }
