@@ -1,11 +1,30 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { mkdirSync, rmSync, existsSync } from 'fs';
-import { runExperiment } from './runner.js';
+import { runExperiment, StartRateLimiter } from './runner.js';
 import type { ResolvedExperimentConfig, EvalFixture } from './types.js';
 import type { Agent } from './agents/types.js';
 import * as agentsIndex from './agents/index.js';
 
 const TEST_DIR = '/tmp/eval-framework-runner-test';
+
+describe('StartRateLimiter', () => {
+  it('starts later batches after the queue empties at the limit', async () => {
+    const limiter = new StartRateLimiter(2, 10);
+    let started = 0;
+
+    for (let batch = 0; batch < 3; batch++) {
+      await Promise.all(
+        Array.from({ length: 3 }, async () => {
+          await limiter.waitToStart();
+          started++;
+        })
+      );
+      expect(started).toBe((batch + 1) * 3);
+    }
+  });
+});
+
+
 
 describe('runExperiment', () => {
   beforeEach(() => {
