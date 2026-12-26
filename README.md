@@ -1046,6 +1046,26 @@ const passRateCsv: Reporter = {
 
 Reporters configured in an experiment file are called by every command that runs it. Library users can also pass `reporters` to `runExperiment()`, which calls them after the config's reporters. When every eval in an experiment is reused, nothing runs and no reporter is called.
 
+### Check coverage against a planned list
+
+The [coverage reporter](./examples/coverage-reporter/coverage.mjs) compares the eval names in an experiment with a list you recorded before building the fixtures. Copy the module next to your experiment and add the reporter to its `reporters` array.
+
+```js
+import { coverageReporter } from './coverage.mjs';
+
+const coverage = coverageReporter({
+  assigned: ['search', 'checkout', 'refund'],
+  fixture: 'shop-builder/v1',
+  emit: row => console.log(JSON.stringify(row)),
+});
+```
+
+If two experiments both pass every eval they see, the same builder could still have dropped an assigned eval. Keep the original assignment separate from discovery and use the same declared fixture revision for both experiments. Check `missing`, `unexpected`, `duplicates` and `reused` before comparing rates. A missing name alone gives no reason for its absence. The reporter lists failure classifications separately when available.
+
+`allNamesFresh` means each assigned name appears exactly once in the experiment summaries with no reused or extra names. It says nothing about individual attempts, records inside an eval, correct scoring or independence. A fully cached experiment emits no report. Reporter output is advisory and never changes scores.
+
+Run the two-experiment example and controls offline with `node --test examples/coverage-reporter/coverage.test.mjs`.
+
 ## Result Reuse
 
 The framework computes a SHA-256 fingerprint for each (eval, config) pair. The fingerprint covers all eval directory files and result-affecting config including `agent`, `model`, `scripts`, `timeout`, `earlyExit`, `runs`, `webResearch`, `disableBundledSkills`, `sandboxImage`, `sandboxUser`, `sandboxSnapshot`, `agentPreinstalled`, the key names (not values) of `agentEnv`, `verifier: 'separate'`, `protectedPaths`, and a pinned `judge`.
